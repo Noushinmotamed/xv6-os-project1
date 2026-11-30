@@ -101,4 +101,11 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int queue;            // which queue: 1 = round robin, 2 = SJF, 3 = FCFS
+  uint queue_tick;      // tick when the process entered its current queue (FCFS needs this)
+  uint wait_ticks;      // ticks spent RUNNABLE without getting the CPU (for aging)
+  int burst;            // Time Burst, used by SJF (default 2)
+  int confidence;       // Confidence 0..100, used by SJF (default 50)
+  int quantum_ticks;    // ticks the process has used in its current round-robin quantum
 };
+

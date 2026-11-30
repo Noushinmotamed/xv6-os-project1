@@ -34,6 +34,7 @@ trapinithart(void)
 // called from, and returns to, trampoline.S
 // return value is user satp for trampoline.S to switch to.
 //
+  
 uint64
 usertrap(void)
 {
@@ -44,7 +45,7 @@ usertrap(void)
 
   // send interrupts and exceptions to kerneltrap(),
   // since we're now in the kernel.
-  w_stvec((uint64)kernelvec); //DOC: kernelvec
+  w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
 
@@ -82,8 +83,14 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2) {
+#ifdef SCHEDULER_MLFQ
+    if (mlfq_should_yield(p))
+      yield();
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -93,8 +100,6 @@ usertrap(void)
   // return to trampoline.S; satp value in a0.
   return satp;
 }
-
-//
 // set up trapframe and control registers for a return to user space
 //
 void
@@ -171,6 +176,9 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
+    #ifdef SCHEDULER_MLFQ
+    mlfq_tick();
+    #endif
   }
 
   // ask for the next timer interrupt. this also clears

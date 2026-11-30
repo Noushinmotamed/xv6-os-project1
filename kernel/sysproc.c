@@ -110,3 +110,25 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+uint64
+sys_getprocs(void)
+{
+ uint64 addr;
+ int max;
+ argaddr(0, &addr);
+ argint(1, &max);
+ if(max < 0)
+   return -1;
+return getprocs(addr, max);
+}
+uint64
+sys_setsjf(void)
+{
+  int pid, burst, conf;
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &conf);
+  if(burst < 1 || conf < 0 || conf > 100)
+    return -1;
+  return setsjf(pid, burst, conf);
+}

@@ -6,6 +6,16 @@
 #include "proc.h"
 #include "defs.h"
 
+static const int nice_weights[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15
+};
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -58,6 +68,32 @@ procinit(void)
   }
 }
 
+int
+setniceproc(int pid, int nice)
+{
+  struct proc *p;
+
+  if (pid <= 0 || nice < -20 || nice > 19)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->pid == pid &&
+        p->state != UNUSED &&
+        p->state != ZOMBIE) {
+      p->nice = nice;
+      p->weight = nice_weights[nice + 20];
+
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
+}
 // Must be called with interrupts disabled,
 // to prevent race with process being moved
 // to a different CPU.
@@ -124,7 +160,11 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->slice_ticks = 0;
+  p->current_slice = 0;
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
     freeproc(p);
@@ -425,47 +465,88 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+
 void
 scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
-
   c->proc = 0;
+
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
-    int found = 0;
+#ifdef SCHEDULER_CFS
+
+    struct proc *best = 0;
+    uint64 best_vruntime = 0;
+    int best_pid = 0;
+
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
+
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
+        if (best == 0 ||
+            p->vruntime < best_vruntime ||
+            (p->vruntime == best_vruntime &&
+             p->pid < best_pid)) {
+
+          best = p;
+          best_vruntime = p->vruntime;
+          best_pid = p->pid;
+        }
+      }
+
+      release(&p->lock);
+    }
+
+    if (best == 0) {
+      asm volatile("wfi");
+      continue;
+    }
+
+    acquire(&best->lock);
+
+    if (best->state == RUNNABLE &&
+        best->vruntime == best_vruntime) {
+
+      best->slice_ticks = 0;
+      best->state = RUNNING;
+      c->proc = best;
+
+      swtch(&c->context, &best->context);
+
+      c->proc = 0;
+    }
+
+    release(&best->lock);
+
+#else
+
+    int found = 0;
+
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+
+      if (p->state == RUNNABLE) {
         p->state = RUNNING;
         c->proc = p;
+
         swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
+
       release(&p->lock);
     }
+
     if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+
+#endif
   }
 }
 

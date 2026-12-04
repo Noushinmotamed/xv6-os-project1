@@ -6,6 +6,73 @@
 #include "proc.h"
 #include "defs.h"
 
+#ifdef SCHEDULER_CFS
+#define CFS_VRUNTIME_SCALE 1000ULL
+#define CFS_PERIOD 12
+#define CFS_MIN_GRANULARITY 2
+
+static struct spinlock cfs_dispatch_lock;
+static struct spinlock cfs_min_lock;
+static uint64 cfs_min_vruntime;
+
+// A process can hold p->lock when consulting the global minimum.
+// Never acquire p->lock while holding cfs_min_lock.
+static uint64
+cfs_min_snapshot(void)
+{
+  uint64 value;
+  acquire(&cfs_min_lock);
+  value = cfs_min_vruntime;
+  release(&cfs_min_lock);
+  return value;
+}
+
+// Caller holds p->lock (e.g., fork or wakeup).
+static void
+cfs_place(struct proc *p)
+{
+  uint64 floor = cfs_min_snapshot();
+  if (p->vruntime < floor)
+    p->vruntime = floor;
+}
+
+// Publish the minimum among RUNNABLE and RUNNING processes, never decreasing it.
+// This function must NOT be called while holding any process lock.
+static void
+cfs_publish_min(uint64 min_vr, int present)
+{
+  if (!present)
+    return;
+  acquire(&cfs_min_lock);
+  if (cfs_min_vruntime < min_vr)
+    cfs_min_vruntime = min_vr;
+  release(&cfs_min_lock);
+}
+
+// Called only for a timer interrupt of the current running process.
+// Return nonzero if the current time slice has expired.
+// Never call yield() while holding p->lock.
+int
+cfs_account_tick(void)
+{
+  struct proc *p = myproc();
+  int should_yield = 0;
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+  if (p->state == RUNNING) {
+    // One hardware timer tick of CPU time, scaled to preserve fractions.
+    p->vruntime += (1024ULL * CFS_VRUNTIME_SCALE) / (uint64)p->weight;
+    p->slice_ticks++;
+    if (p->current_slice > 0 && p->slice_ticks >= p->current_slice)
+      should_yield = 1;
+  }
+  release(&p->lock);
+  return should_yield;
+}
+#endif
+
 static const int nice_weights[40] = {
   88761, 71755, 56483, 46273, 36291,
   29154, 23254, 18705, 14949, 11916,
@@ -61,6 +128,11 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHEDULER_CFS
+  initlock(&cfs_dispatch_lock, "cfs_dispatch");
+  initlock(&cfs_min_lock, "cfs_min");
+  cfs_min_vruntime = 0;
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -265,6 +337,9 @@ userinit(void)
 
   p->cwd = namei("/");
 
+#ifdef SCHEDULER_CFS
+  cfs_place(p);
+#endif
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -338,6 +413,9 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#ifdef SCHEDULER_CFS
+  cfs_place(np);
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -478,74 +556,79 @@ scheduler(void)
     intr_off();
 
 #ifdef SCHEDULER_CFS
-
     struct proc *best = 0;
-    uint64 best_vruntime = 0;
+    uint64 best_vr = 0;
     int best_pid = 0;
+    uint64 min_vr = 0;
+    int have_min = 0;
+    int total_weight = 0;
 
+    // Serialize the selection phase across CPUs so two CPUs do not
+    // pick the same candidate from a stale scan.
+    acquire(&cfs_dispatch_lock);
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
 
-      if (p->state == RUNNABLE) {
-        if (best == 0 ||
-            p->vruntime < best_vruntime ||
-            (p->vruntime == best_vruntime &&
-             p->pid < best_pid)) {
-
-          best = p;
-          best_vruntime = p->vruntime;
-          best_pid = p->pid;
+      if (p->state == RUNNABLE || p->state == RUNNING) {
+        total_weight += p->weight;
+        if (!have_min || p->vruntime < min_vr) {
+          min_vr = p->vruntime;
+          have_min = 1;
         }
       }
-
+      if (p->state == RUNNABLE &&
+          (best == 0 || p->vruntime < best_vr ||
+           (p->vruntime == best_vr && p->pid < best_pid))) {
+        best = p;
+        best_vr = p->vruntime;
+        best_pid = p->pid;
+      }
       release(&p->lock);
     }
 
-    if (best == 0) {
+    cfs_publish_min(min_vr, have_min);
+
+    if (best) {
+      acquire(&best->lock);
+      if (best->state == RUNNABLE && best->vruntime == best_vr) {
+        // Sum includes all runnable/running processes at scan time.
+        int slice = (CFS_PERIOD * best->weight + total_weight / 2) /
+                    total_weight;
+        if (slice < CFS_MIN_GRANULARITY)
+          slice = CFS_MIN_GRANULARITY;
+
+        best->current_slice = slice;
+        best->slice_ticks = 0;
+        best->state = RUNNING;
+        c->proc = best;
+        release(&cfs_dispatch_lock);
+
+        swtch(&c->context, &best->context);
+        c->proc = 0;
+        release(&best->lock);
+        continue;
+      }
+      release(&best->lock);
+    }
+    release(&cfs_dispatch_lock);
+    if (best == 0)
       asm volatile("wfi");
-      continue;
-    }
-
-    acquire(&best->lock);
-
-    if (best->state == RUNNABLE &&
-        best->vruntime == best_vruntime) {
-
-      best->slice_ticks = 0;
-      best->state = RUNNING;
-      c->proc = best;
-
-      swtch(&c->context, &best->context);
-
-      c->proc = 0;
-    }
-
-    release(&best->lock);
 
 #else
-
     int found = 0;
-
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-
       if (p->state == RUNNABLE) {
         p->state = RUNNING;
         c->proc = p;
-
         swtch(&c->context, &p->context);
-
         c->proc = 0;
         found = 1;
       }
-
       release(&p->lock);
     }
-
-    if (found == 0) {
+    if (found == 0)
       asm volatile("wfi");
-    }
-
 #endif
   }
 }
@@ -668,6 +751,9 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+#ifdef SCHEDULER_CFS
+        cfs_place(p);
+#endif
         p->state = RUNNABLE;
       }
     }
@@ -692,6 +778,9 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+#ifdef SCHEDULER_CFS
+        cfs_place(p);
+#endif
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -778,7 +867,12 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
+#ifdef SCHEDULER_CFS
+    printk("%d %s %s nice=%d vruntime=%ld", p->pid, state,
+           p->name, p->nice, (long)p->vruntime);
+#else
     printk("%d %s %s", p->pid, state, p->name);
+#endif
     printk("\n");
   }
 }

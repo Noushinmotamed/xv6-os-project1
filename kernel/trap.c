@@ -81,9 +81,15 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  // The CFS quantum can span multiple timer ticks.
+  if (which_dev == 2) {
+#ifdef SCHEDULER_CFS
+    if (cfs_account_tick())
+      yield();
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -153,9 +159,15 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  // Charge the running process even for time spent in the kernel.
+  if (which_dev == 2 && myproc() != 0) {
+#ifdef SCHEDULER_CFS
+    if (cfs_account_tick())
+      yield();
+#else
     yield();
+#endif
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.

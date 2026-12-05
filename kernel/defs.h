@@ -107,6 +107,10 @@ int             getprocs(uint64, int);
 void            mlfq_tick(void);
 int             mlfq_should_yield(struct proc*);
 int             setsjf(int, int, int);
+int             setniceproc(int, int);
+#ifdef SCHEDULER_CFS
+int             cfs_account_tick(void);
+#endif 
 // swtch.S
 void            swtch(struct context*, struct context*);
 

@@ -27,6 +27,7 @@ int pause(int);
 int uptime(void);
 int sync(void);
 int setsjf(int, int, int);
+int setnice(int pid, int nice);
 
 // ulib.c
 int stat(const char *, struct stat *);

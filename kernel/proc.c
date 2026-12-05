@@ -6,6 +6,18 @@
 #include "proc.h"
 #include "defs.h"
 #include "pinfo.h"
+#ifdef SCHEDULER_CFS
+static const int nice_weights[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15
+};
+#endif
 #ifdef SCHEDULER_MLFQ
 static struct spinlock rng_lock;
 #endif
@@ -14,6 +26,31 @@ struct cpu cpus[NCPU];
 struct proc proc[NPROC];
 
 struct proc *initproc;
+#ifdef SCHEDULER_CFS
+static struct spinlock cfs_min_lock;
+static uint64 cfs_min_vruntime = 0;
+
+static uint64
+cfs_min_snapshot(void)
+{
+  uint64 value;
+
+  acquire(&cfs_min_lock);
+  value = cfs_min_vruntime;
+  release(&cfs_min_lock);
+
+  return value;
+}
+
+static void
+cfs_place(struct proc *p)
+{
+  uint64 min_vruntime = cfs_min_snapshot();
+
+  if (p->vruntime < min_vruntime)
+    p->vruntime = min_vruntime;
+}
+#endif
 
 int nextpid = 1;
 struct spinlock pid_lock;
@@ -62,7 +99,46 @@ procinit(void)
 #ifdef SCHEDULER_MLFQ
   initlock(&rng_lock, "rng");
 #endif
+#ifdef SCHEDULER_CFS
+  initlock(&cfs_min_lock, "cfs_min");
+#endif
 }
+#ifdef SCHEDULER_CFS
+int
+setniceproc(int pid, int nice)
+{
+  struct proc *p;
+
+  if (pid <= 0 || nice < -20 || nice > 19)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->pid == pid &&
+        p->state != UNUSED &&
+        p->state != ZOMBIE) {
+      p->nice = nice;
+      p->weight = nice_weights[nice + 20];
+
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
+}
+#else
+int
+setniceproc(int pid, int nice)
+{
+  (void)pid;
+  (void)nice;
+  return -1;
+}
+#endif
 
 // Must be called with interrupts disabled,
 // to prevent race with process being moved
@@ -136,6 +212,13 @@ found:
   p->burst = 2;
   p->confidence = 50;
   p->quantum_ticks = 0;
+  #ifdef SCHEDULER_CFS
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->slice_ticks = 0;
+  p->current_slice = 0;
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -233,18 +316,28 @@ userinit(void)
   struct proc *p;
 
   p = allocproc();
+  #ifdef SCHEDULER_CFS
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->slice_ticks = 0;
+  p->current_slice = 0;
+#endif
   p->queue = 1;
   initproc = p;
 
   p->cwd = namei("/");
 
+  #ifdef SCHEDULER_CFS
+  cfs_place(p);
+#endif
   p->state = RUNNABLE;
 
   release(&p->lock);
 }
 
 // Grow or shrink user memory by n bytes.
-// Return 0 on success, -1 on failure.
+
 int
 growproc(int n)
 {
@@ -281,6 +374,13 @@ kfork(void)
   }
     if(p->pid == 1)
     np->queue = 1;
+    #ifdef SCHEDULER_CFS
+  np->nice = p->nice;
+  np->weight = p->weight;
+  np->vruntime = p->vruntime;
+  np->slice_ticks = 0;
+  np->current_slice = 0;
+#endif
 
   // Copy user memory from parent to child.
   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
@@ -313,8 +413,11 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
-  np->state = RUNNABLE;
-  release(&np->lock);
+#ifdef SCHEDULER_CFS
+cfs_place(np);
+#endif
+np->state = RUNNABLE;
+release(&np->lock);
 
   return pid;
 }
@@ -440,7 +543,84 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
-#ifdef SCHEDULER_MLFQ
+#ifdef SCHEDULER_CFS
+void
+scheduler(void)
+{
+  struct proc *q;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    struct proc *best = 0;
+    uint64 min_vruntime = 0;
+    int total_weight = 0;
+
+    // Calculate total weight of runnable processes.
+    for (q = proc; q < &proc[NPROC]; q++) {
+      acquire(&q->lock);
+      if (q->state == RUNNABLE) {
+        total_weight += q->weight;
+        if (best == 0 || q->vruntime < min_vruntime) {
+          best = q;
+          min_vruntime = q->vruntime;
+        }
+      }
+      release(&q->lock);
+    }
+
+    if (best != 0 && total_weight > 0) {
+      acquire(&best->lock);
+
+      // Recheck because another CPU may have selected it.
+      if (best->state == RUNNABLE) {
+        best->state = RUNNING;
+        best->slice_ticks = 0;
+        best->current_slice =
+          (12 * best->weight) / total_weight;
+
+        if (best->current_slice < 2)
+          best->current_slice = 2;
+
+        c->proc = best;
+        swtch(&c->context, &best->context);
+        mycpu()->intena = 0;
+        c->proc = 0;
+      }
+
+            release(&best->lock);
+
+      uint64 new_min = 0;
+      int found = 0;
+
+      for (q = proc; q < &proc[NPROC]; q++) {
+        acquire(&q->lock);
+        if (q->state == RUNNABLE || q->state == RUNNING) {
+          if (!found || q->vruntime < new_min) {
+            new_min = q->vruntime;
+            found = 1;
+          }
+        }
+        release(&q->lock);
+      }
+
+      if (found) {
+        acquire(&cfs_min_lock);
+        if (new_min > cfs_min_vruntime)
+          cfs_min_vruntime = new_min;
+        release(&cfs_min_lock);
+      }
+    } else {
+      asm volatile("wfi");
+    }
+  }
+}
+
+#elif defined(SCHEDULER_MLFQ)
 static uint rng_state = 12345;   // seed
 
 
@@ -711,8 +891,11 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
-      }
+#ifdef SCHEDULER_CFS
+  cfs_place(p);
+#endif
+  p->state = RUNNABLE;
+}
     }
     release(&p->lock);
   }
@@ -735,6 +918,9 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+#ifdef SCHEDULER_CFS
+        cfs_place(p);
+#endif
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -744,7 +930,6 @@ kkill(int pid)
   }
   return -1;
 }
-
 void
 setkilled(struct proc *p)
 {
@@ -892,6 +1077,31 @@ mlfq_should_yield(struct proc *p)
   r = (p->queue == 1 && p->quantum_ticks >= QUANTUM_RR);
   release(&p->lock);
   return r;
+}
+#endif
+#ifdef SCHEDULER_CFS
+int
+cfs_account_tick(void)
+{
+  struct proc *p = myproc();
+  int should_yield = 0;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  if (p->state == RUNNING) {
+    p->vruntime += (1024ULL * 1000) / (uint64)p->weight;
+    p->slice_ticks++;
+
+    if (p->current_slice > 0 &&
+        p->slice_ticks >= p->current_slice)
+      should_yield = 1;
+  }
+
+  release(&p->lock);
+  return should_yield;
 }
 #endif
 int

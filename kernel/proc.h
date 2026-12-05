@@ -107,5 +107,11 @@ struct proc {
   int burst;            // Time Burst, used by SJF (default 2)
   int confidence;       // Confidence 0..100, used by SJF (default 50)
   int quantum_ticks;    // ticks the process has used in its current round-robin quantum
+  // CFS state
+  int nice;
+  int weight;
+  uint64 vruntime;
+  int slice_ticks;
+  int current_slice;
 };
 

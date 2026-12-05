@@ -30,6 +30,33 @@ OBJS = \
   $K/plic.o \
   $K/virtio_disk.o
 
+UPROGS=\
+	$U/_cat\
+	$U/_echo\
+	$U/_forktest\
+	$U/_grep\
+	$U/_init\
+	$U/_kill\
+	$U/_ln\
+	$U/_ls\
+	$U/_mkdir\
+	$U/_rm\
+	$U/_sh\
+	$U/_stressfs\
+	$U/_usertests\
+	$U/_grind\
+	$U/_wc\
+	$U/_zombie\
+	$U/_nicetest\
+	$U/_logstress\
+	$U/_forphan\
+	$U/_dorphan\
+	$U/_sync\
+	$U/_ps\
+	$U/_pstest\
+	$U/_rrtest\
+	$U/_mlfqtest
+
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
 #TOOLPREFIX = 
@@ -149,6 +176,7 @@ UPROGS=\
 	$U/_grind\
 	$U/_wc\
 	$U/_zombie\
+        $U/_nicetest\
 	$U/_logstress\
 	$U/_forphan\
 	$U/_dorphan\
@@ -156,7 +184,8 @@ UPROGS=\
         $U/_ps\
 	$U/_pstest\
 	$U/_rrtest\
-        $U/_mlfqtest
+        $U/_mlfqtest\
+$U/_cfstest
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
 
